@@ -350,7 +350,10 @@ impl RegistrarModule for Namecheap {
         })
     }
 
-    fn get_dns<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, RegistrarResult<Vec<DnsZoneRecord>>> {
+    fn get_dns<'a>(
+        &'a self,
+        domain: &'a str,
+    ) -> BoxFuture<'a, RegistrarResult<Vec<DnsZoneRecord>>> {
         Box::pin(async move {
             let (sld, tld) = split(domain);
             let b = self
