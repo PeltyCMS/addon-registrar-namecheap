@@ -3,7 +3,7 @@
 use md5::{Digest, Md5};
 use pelty_addon_registrar_common::*;
 use pelty_provisioning::registrar::{
-    Contact, RegistrarError, RegistrarModule, RegistrarResult, RemoteDomain,
+    Contact, DnsZoneRecord, RegistrarError, RegistrarModule, RegistrarResult, RemoteDomain,
 };
 use pelty_provisioning::registrars::{RegRequest, RegTransport};
 use pelty_provisioning::BoxFuture;
@@ -83,6 +83,34 @@ impl Namecheap {
         }
         Ok(body)
     }
+    fn nc_dns_hosts(xml: &str) -> Vec<DnsZoneRecord> {
+        let tag = "host";
+        let mut out = vec![];
+        let needle = format!("<{tag} ");
+        let mut from = 0;
+        while let Some(i) = xml[from..].find(&needle) {
+            let start = from + i;
+            let gt = start + xml[start..].find('>').unwrap_or(xml.len() - start);
+            let el = &xml[start..gt];
+            let host = xml_attr(el, tag, "Name").unwrap_or_else(|| "@".into());
+            let rtype = xml_attr(el, tag, "Type").unwrap_or_else(|| "A".into());
+            let value = xml_attr(el, tag, "Address").unwrap_or_default();
+            let ttl: u32 = xml_attr(el, tag, "TTL")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(3600);
+            let priority = xml_attr(el, tag, "MXPref").and_then(|s| s.parse().ok());
+            out.push(DnsZoneRecord {
+                rtype,
+                host,
+                value,
+                ttl,
+                priority,
+            });
+            from = gt + 1;
+        }
+        out
+    }
+
     fn nc_contacts(c: &Contact) -> Vec<(String, String)> {
         let (first, last) = names(c);
         let mut v = vec![];
@@ -322,10 +350,26 @@ impl RegistrarModule for Namecheap {
         })
     }
 
+    fn get_dns<'a>(
+        &'a self,
+        domain: &'a str,
+    ) -> BoxFuture<'a, RegistrarResult<Vec<DnsZoneRecord>>> {
+        Box::pin(async move {
+            let (sld, tld) = split(domain);
+            let b = self
+                .nc(
+                    "namecheap.domains.dns.getHosts",
+                    &[("SLD", sld), ("TLD", tld)],
+                )
+                .await?;
+            Ok(Self::nc_dns_hosts(&b))
+        })
+    }
+
     fn replace_dns<'a>(
         &'a self,
         domain: &'a str,
-        records: &'a [pelty_provisioning::registrar::DnsZoneRecord],
+        records: &'a [DnsZoneRecord],
     ) -> BoxFuture<'a, RegistrarResult<()>> {
         Box::pin(async move {
             let (sld, tld) = split(domain);
@@ -430,5 +474,14 @@ mod tests {
             Err(RegistrarError::Unavailable)
         ));
         assert_eq!(r.epp_code("pelty.com").await.unwrap(), None);
+        t.push(200, r#"<ApiResponse Status="OK"><DomainRenewResult DomainName="pelty.com" Renewed="true"/></ApiResponse>"#);
+        r.renew("pelty.com", 1, "2028-03-07").await.unwrap();
+        t.push(200, r#"<ApiResponse Status="ERROR"><Errors><Error>Invalid Auth/EPP code</Error></Errors></ApiResponse>"#);
+        assert!(matches!(
+            r.transfer("pelty.com", "bad", "").await,
+            Err(RegistrarError::BadAuthCode)
+        ));
+        t.push(200, r#"<ApiResponse Status="OK"><DomainDNSGetHostsResult Domain="pelty.com"><host HostId="1" Name="@" Type="A" Address="9.9.9.9" MXPref="0" TTL="300" /></DomainDNSGetHostsResult></ApiResponse>"#);
+        assert_eq!(r.get_dns("pelty.com").await.unwrap()[0].value, "9.9.9.9");
     }
 }
